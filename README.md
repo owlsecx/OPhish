@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/Category-OReconnaissance-blue?style=flat-square"/>
   <img src="https://img.shields.io/badge/License-Source_by_2027-red?style=flat-square"/>
   <img src="https://img.shields.io/badge/Part%20of-OwlSec%20Toolkit-7b5ea7?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Version-1.0.0-cyan?style=flat-square"/>
+  <img src="https://img.shields.io/badge/Version-1.0-cyan?style=flat-square"/>
 </p>
 
 > **OPhish** — Analyses URLs, SMS and email content to detect phishing, domain reputation and brand impersonation
