@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OPhish
+GenericName=Phishing Detection Engine
+Comment=Analyses URLs, SMS and email content to detect phishing, domain reputation and brand impersonation
+Exec=x-terminal-emulator -e bash -c "sudo /usr/bin/OPhish; echo; read -n1 -r -p 'Press any key to close...'"
+Icon=/usr/share/icons/Owl.png
+Terminal=false
+Categories=ORecon;
+Keywords=OPhish;phishing;smishing;url;owlsec;
+StartupNotify=true
