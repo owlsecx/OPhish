@@ -8,7 +8,7 @@ version = "1.0"
 description = "Phishing, smishing, QRishing and email threat detection engine — analyses URLs, bulk URL lists, SMS messages, .eml emails and QR-code images with heuristic risk scoring, typosquatting, homoglyph and entropy checks, optional threat-intelligence APIs, and JSON/TXT/CSV/HTML export"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "GPL-3.0" }
+license = { text = "GPL-3.0-only" }
 authors = [{ name = "khaled.s.haddad" }]
 keywords = ["phishing", "smishing", "url", "email", "qr", "detection", "owlsec"]
 classifiers = [
