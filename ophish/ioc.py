@@ -127,7 +127,7 @@ PHISH_IOC_DB: Dict[str, Any] = {
         "steam-community-offer.com", "discord-nitro-free.xyz",
     ],
     "homoglyphs": {
-        "0": "o", "1": "i", "1": "l", "3": "e", "4": "a",
+        "0": "o", "1": "l", "3": "e", "4": "a",
         "5": "s", "6": "b", "7": "t", "8": "b", "@": "a",
         "vv": "w", "rn": "m",
     },
