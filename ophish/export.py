@@ -1,130 +1,140 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import List, datetime, json
+from .deps import List, csv, datetime, html, io, json, Path
 from .config import VERSION
+from .htmlkit import html_chip, html_page, html_search, html_table, html_tiles
 from .ui import C, color
 
 # ══════════════════════════════════════════════════════════════════════════════
 #   REPORT EXPORT
 # ══════════════════════════════════════════════════════════════════════════════
 
-def export_phish_report(results: List[dict], mode: str = "J",
-                        output_path: str = None):
-    """Export results to JSON, TXT, or HTML."""
-    ts   = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    base = output_path or f"ophish_report_{ts}"
-
-    def _clean(r: dict) -> dict:
-        return {k: v for k, v in r.items() if k != "_rs"}
-
-    if mode == "J":
-        path = base if base.endswith(".json") else base + ".json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump([_clean(r) for r in results], f,
-                      indent=2, ensure_ascii=False, default=str)
-        print(color(f"  [✔] JSON report saved: {path}", C.GREEN_BOLD))
-
-    elif mode == "T":
-        path = base if base.endswith(".txt") else base + ".txt"
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(f"OPHISH Report — OPHISH v{VERSION} — {ts}\n")
-            f.write("=" * 74 + "\n\n")
-            for r in results:
-                f.write(f"URL    : {r.get('input_url','?')}\n")
-                f.write(f"Score  : {r.get('risk_score',0)}/100\n")
-                f.write(f"Verdict: {r.get('verdict','?')}\n")
-                for finding in r.get("findings", []):
-                    if finding["points"] > 0:
-                        f.write(f"  +{finding['points']:3}  {finding['label']}"
-                                f"  {finding.get('detail','')}\n")
-                f.write("\n" + "-" * 60 + "\n\n")
-        print(color(f"  [✔] Text report saved: {path}", C.GREEN_BOLD))
-
-    elif mode == "H":
-        path = base if base.endswith(".html") else base + ".html"
-        _export_html(results, path, ts)
-        print(color(f"  [✔] HTML report saved: {path}", C.GREEN_BOLD))
+VERDICT_SEVERITY = {"PHISHING": "critical", "SUSPICIOUS": "high", "QUESTIONABLE": "medium",
+                    "CLEAN": "good", "ERROR": "info", "TEXT": "info"}
 
 
-def _export_html(results: List[dict], path: str, ts: str):
-    verdict_style = {
-        "PHISHING":     "background:#c0392b;color:#fff",
-        "SUSPICIOUS":   "background:#e74c3c;color:#fff",
-        "QUESTIONABLE": "background:#f39c12;color:#fff",
-        "CLEAN":        "background:#27ae60;color:#fff",
-    }
-    rows = ""
+def result_title(r: dict) -> str:
+    """What was analysed: a URL, the text of an SMS or a mail."""
+    return str(r.get("input_url") or r.get("text") or "?")
+
+
+def _clean(r: dict) -> dict:
+    out = {k: v for k, v in r.items() if k != "_rs"}
+    if "url_analyses" in out:
+        out["url_analyses"] = [_clean(x) for x in out["url_analyses"]]
+    return out
+
+
+def _to_json(results: List[dict]) -> str:
+    return json.dumps([_clean(r) for r in results], indent=2, ensure_ascii=False, default=str) + "\n"
+
+
+def _to_txt(results: List[dict]) -> str:
+    lines = [f"OPHISH Report — OPHISH v{VERSION} — {datetime.datetime.now():%Y-%m-%d %H:%M:%S}", "=" * 74, ""]
     for r in results:
-        v    = r.get("verdict", "UNKNOWN")
-        s    = r.get("risk_score", 0)
-        url  = r.get("input_url", "?")[:80]
-        style = verdict_style.get(v, "")
-        rows += (f"<tr><td>{url}</td>"
-                 f"<td style='{style};padding:4px 8px;border-radius:4px;"
-                 f"text-align:center'>{v}</td>"
-                 f"<td style='text-align:center'>{s}/100</td></tr>\n")
+        lines += [f"Item   : {result_title(r)}", f"Score  : {r.get('risk_score', 0)}/100",
+                  f"Verdict: {r.get('verdict', '?')}"]
+        if r.get("error"):
+            lines.append(f"Error  : {r['error']}")
+        for f in r.get("findings", []):
+            if f["points"] >= 0:
+                lines.append(f"  +{f['points']:3}  {f['label']}  {f.get('detail') or ''}".rstrip())
+        for link in r.get("url_analyses", []):
+            lines.append(f"  link {link['risk_score']:3}/100 {link['verdict']:<13} {link['input_url']}")
+        lines += ["", "-" * 60, ""]
+    return "\n".join(lines)
 
-    html = f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8">
-<title>OPHISH Report {ts}</title>
-<style>
-  body{{font-family:monospace;background:#0d1117;color:#c9d1d9;padding:20px}}
-  h1{{color:#39d353}}
-  table{{width:100%;border-collapse:collapse;margin-top:20px}}
-  th{{background:#161b22;color:#58a6ff;padding:8px;text-align:left}}
-  td{{padding:8px;border-bottom:1px solid #21262d}}
-  tr:hover td{{background:#161b22}}
-</style></head><body>
-<h1>🦉 OPHISH Report — v{VERSION}</h1>
-<p style="color:#8b949e">Generated: {ts} · Total: {len(results)} results</p>
-<table>
-<tr><th>URL</th><th>Verdict</th><th>Score</th></tr>
-{rows}
-</table></body></html>"""
 
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(html)
+def _to_csv(results: List[dict]) -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["item", "score", "verdict", "findings", "error"])
+    for r in results:
+        cells = [result_title(r), r.get("risk_score", 0), r.get("verdict", "?"),
+                 "; ".join(f["label"] for f in r.get("findings", []) if f["points"] > 0), r.get("error") or ""]
+        # a spreadsheet must not run a text as a formula
+        w.writerow(["'" + c if isinstance(c, str) and c[:1] in ("=", "+", "-", "@") else c for c in cells])
+    return buf.getvalue()
+
+
+def _facts(r: dict) -> list:
+    """The measured facts of one result as name / value rows."""
+    rows = []
+    if r.get("kind") == "email":
+        h, spf, dmarc = r["headers"], r.get("spf") or {}, r.get("dmarc") or {}
+        state = lambda x, text: "not checked" if not x.get("checked") else text if x.get("found") else "missing"
+        rows += [["From", h["from"]], ["To", h["to"]], ["Reply-To", h["reply_to"]], ["Return-Path", h["return_path"]],
+                 ["Date", h["date"]], ["Mailer", h["x_mailer"]], ["Received hops", len(h["received"])],
+                 ["Authentication-Results", h["auth_results"]],
+                 ["SPF of the sender domain", state(spf, spf.get("record", ""))],
+                 ["DMARC of the sender domain", state(dmarc, dmarc.get("record", ""))]]
+        rows += [["Attachment", f"{a['name']} ({a['type']}, {a['size']:,} bytes)"] for a in r.get("attachments", [])]
+    if r.get("sender"):
+        rows.append(["Sender", r["sender"]])
+    whois, tls, chain = r.get("whois") or {}, r.get("ssl") or {}, r.get("redirects") or []
+    if (r.get("dns") or {}).get("ips"):
+        rows.append(["Addresses", ", ".join(r["dns"]["ips"])])
+    if whois.get("created"):
+        rows.append(["Registered", f"{whois['created'][:10]} ({whois['age_days']} days ago), {whois.get('registrar') or ''}"])
+    if tls.get("valid"):
+        rows.append(["Certificate", f"valid, {tls['issuer'].get('organizationName', '')}, {tls['days_left']} days left"])
+    if len(chain) > 1:
+        rows.append(["Redirects", " → ".join(chain)])
+    if (r.get("html_analysis") or {}).get("title"):
+        rows.append(["Page title", r["html_analysis"]["title"]])
+    return [[k, v] for k, v in rows if v not in ("", None)]
+
+
+def _to_html(results: List[dict]) -> str:
+    e = html.escape
+    count = lambda v: sum(r.get("verdict") == v for r in results)
+    body = html_tiles([("Analysed", len(results), ""), ("Phishing", count("PHISHING"), "score 80 and more"),
+                       ("Suspicious", count("SUSPICIOUS"), "55 – 79"),
+                       ("Questionable", count("QUESTIONABLE"), "30 – 54"), ("Clean", count("CLEAN"), "below 30")])
+    body += html_search("Filter…")
+    # suspicious addresses are shown as text, never as links to click on
+    body += "<h2>Overview</h2>" + html_table(["Item", "Verdict", "Score"], [
+        [(e(result_title(r)[:300]), "b"), (html_chip(r.get("verdict", "?"), VERDICT_SEVERITY.get(r.get("verdict"), "info")), "n"),
+         r.get("risk_score", 0)] for r in results], find=True)
+    if len(results) <= 200:
+        body += "<h2>Details</h2>"
+        for r in results:
+            body += (f'<details class="find"{" open" if len(results) == 1 else ""}><summary>'
+                     f'{html_chip(r.get("verdict", "?"), VERDICT_SEVERITY.get(r.get("verdict"), "info"))} '
+                     f'{r.get("risk_score", 0)}/100 — {e(result_title(r)[:120])}</summary>')
+            if r.get("error"):
+                body += f"<p>{e(r['error'])}</p>"
+            facts = _facts(r)
+            if facts:
+                body += "<p></p>" + html_table(["Fact", "Value"], [[k, (e(str(v)), "b")] for k, v in facts])
+            found = [f for f in r.get("findings", []) if f["points"] >= 0]
+            if found:
+                body += "<p></p>" + html_table(["Points", "Finding", "Detail"], [
+                    [f"+{f['points']}" if f["points"] else "·", f["label"], f.get("detail") or ""] for f in found])
+            links = r.get("url_analyses", [])
+            if links:
+                body += "<p></p>" + html_table(["Link", "Verdict", "Score", "Main reasons"], [
+                    [(e(x["input_url"]), "b"), x["verdict"], x["risk_score"],
+                     "; ".join(f["label"] for f in x["findings"] if f["points"] > 0)[:200]] for x in links])
+            body += "</details>\n"
+    return html_page("OPhish", VERSION, "khaled.s.haddad · owlsec.org", "phishing analysis",
+                     [("Generated", f"{datetime.datetime.now():%Y-%m-%d %H:%M:%S}")], body,
+                     "a score is a hint, not a proof")
+
+
+FORMATS = {"J": ("json", _to_json), "T": ("txt", _to_txt), "H": ("html", _to_html), "C": ("csv", _to_csv)}
+
+
+def export_phish_report(results: List[dict], mode: str = "J",
+                        output_path: str = None) -> bool:
+    """Export results to JSON, TXT, HTML or CSV; False when it could not be saved."""
+    ext, render = FORMATS[mode]
+    path = Path(output_path).expanduser() if output_path else \
+        Path(f"ophish_report_{datetime.datetime.now():%Y%m%d_%H%M%S}.{ext}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(render(results))
+    except OSError as e:
+        print(color(f"  [✘] Report not saved: {e}", C.RED))
+        return False
+    print(color(f"  [✔] {ext.upper()} report saved: {path}", C.GREEN_BOLD))
+    return True

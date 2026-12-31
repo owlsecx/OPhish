@@ -1,50 +1,4 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import List, ThreadPoolExecutor, as_completed, threading
+from .deps import List, ThreadPoolExecutor, as_completed, sys, threading
 from .config import _cfg
 from .ui import C, color
 from .url_analyzer import URLAnalyser
@@ -63,28 +17,31 @@ class DomainBulkScanner:
         self.url_analyser = URLAnalyser()
         self.threads = int(_cfg.get("general", "bulk_threads", fallback="10"))
 
-    def scan_file(self, path: str, min_score: int = 25) -> List[dict]:
+    def scan_file(self, path: str, min_score: int = 25, deep: bool = True) -> List[dict]:
         entries = []
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
                 for line in f:
                     line = line.strip()
                     if line and not line.startswith("#"):
                         entries.append(line)
-        except Exception as e:
-            print(color(f"  [✘] Cannot read file: {e}", C.RED))
-        return self.scan_list(entries, min_score)
+        except OSError as e:
+            print(color(f"  [✘] Cannot read file: {e}", C.RED), file=sys.stderr)
+            raise
+        return self.scan_list(entries, min_score, deep=deep)
 
     def scan_list(self, entries: List[str],
                   min_score: int = 0,
-                  show_progress: bool = True) -> List[dict]:
+                  show_progress: bool = True,
+                  deep: bool = True) -> List[dict]:
+        show_progress = show_progress and sys.stdout.isatty()
         results: List[dict] = []
         total   = len(entries)
         done    = [0]
         lock    = threading.Lock()
 
         def _scan_one(entry: str) -> dict:
-            r = self.url_analyser.analyse(entry)
+            r = self.url_analyser.analyse(entry, deep)
             with lock:
                 done[0] += 1
                 if show_progress:
@@ -92,19 +49,20 @@ class DomainBulkScanner:
                     bar  = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
                     print(f"\r  {color(bar, C.GREEN_DIM)} "
                           f"{color(f'{done[0]}/{total}', C.DIM)} "
-                          f"{color(entry[:35], C.WHITE):<40}",
+                          f"{color(f'{entry[:35]:<36}', C.WHITE)}",
                           end="", flush=True)
             return r
 
-        with ThreadPoolExecutor(max_workers=self.threads) as pool:
-            futures = {pool.submit(_scan_one, e): e for e in entries}
+        pool = ThreadPoolExecutor(max_workers=self.threads)
+        try:
+            futures = [pool.submit(_scan_one, e) for e in entries]
             for future in as_completed(futures):
-                try:
-                    r = future.result()
-                    if r["risk_score"] >= min_score:
-                        results.append(r)
-                except Exception:
-                    pass
+                r = future.result()
+                # what could not be checked is always shown
+                if r["risk_score"] >= min_score or r["verdict"] == "ERROR":
+                    results.append(r)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
         if show_progress:
             print()  # newline after progress bar

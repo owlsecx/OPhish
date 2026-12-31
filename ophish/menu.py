@@ -1,51 +1,5 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
 from .deps import os, sys, time
-from .config import CONFIG_FILE, PIL_mod, VERSION, _cfg, bs4_mod, dns_mod, pyzbar_mod, requests_mod, tld_mod, whois_mod
+from .config import CONFIG_FILE, PIL_mod, VERSION, _cfg, bs4_mod, dns_mod, pyzbar_mod, requests_mod, whois_mod
 from .modules import _print_help, _prompt_export, _session_results, module_bulk_scan, module_config, module_email_scan, module_ioc_manager, module_omobilescan_bridge, module_qr_scan, module_sms_scan, module_url_scan
 from .ui import C, color, pause
 
@@ -73,7 +27,6 @@ def _dep_status() -> str:
         "dnspython": dns_mod is not None,
         "whois":     whois_mod is not None,
         "bs4":       bs4_mod is not None,
-        "tldextract":tld_mod is not None,
         "Pillow":    PIL_mod is not None,
         "pyzbar":    pyzbar_mod is not None,
     }
@@ -87,7 +40,6 @@ def _api_status() -> str:
         "VT":    bool(_cfg.get("api", "virustotal_key",   fallback="").strip()),
         "GSB":   bool(_cfg.get("api", "safebrowsing_key", fallback="").strip()),
         "Abuse": bool(_cfg.get("api", "abuseipdb_key",    fallback="").strip()),
-        "URLScan":bool(_cfg.get("api","urlscan_key",       fallback="").strip()),
     }
     parts = []
     for k, v in keys.items():
@@ -109,11 +61,11 @@ def main_menu():
         modules = [
             ("1", "URL Analyser     ", "Deep 30+ check phishing detection for any URL",    C.GREEN),
             ("2", "SMS / Smishing   ", "Analyse SMS messages for smishing (19 patterns)",   C.GREEN),
-            ("3", "Email Phishing   ", "Analyse .eml — SPF/DMARC/DKIM aware",              C.AMBER),
+            ("3", "Email Phishing   ", "Analyse .eml — SPF/DMARC aware",              C.AMBER),
             ("4", "QR Code (QRish)  ", "Decode QR codes and analyse URLs",                 C.CYAN),
             ("5", "Bulk Scanner     ", "Threaded scan of hundreds of URLs from file",       C.MAGENTA),
             ("6", "OMOBILESCAN Link ", "Full analysis of OMOBILESCAN reports",              C.CYAN),
-            ("7", "IOC Manager      ", "Manage custom phishing domain blacklist",            C.GREEN_DIM),
+            ("7", "IOC Manager      ", "Own blacklist and trusted domains",            C.GREEN_DIM),
             ("8", "Configuration    ", "View/edit settings and API keys",                   C.DIM),
         ]
 
@@ -131,12 +83,7 @@ def main_menu():
                     f"  |  Config: {CONFIG_FILE}", C.DIM))
         print()
 
-        try:
-            choice = input(color("  [»] Select option: ", C.GREEN_BOLD)).strip().upper()
-        except EOFError:
-            print(color(f"\n  [✔] OPHISH v{VERSION} — Goodbye. Stay safe.\n",
-                        C.GREEN_DIM))
-            sys.exit(0)
+        choice = input(color("  [»] Select option: ", C.GREEN_BOLD)).strip().upper()
 
         dispatch = {
             "1": module_url_scan,
@@ -150,7 +97,10 @@ def main_menu():
         }
 
         if choice in dispatch:
-            dispatch[choice]()
+            try:
+                dispatch[choice]()
+            except KeyboardInterrupt:
+                print(color("\n  [!] Cancelled.", C.AMBER))
             pause()
         elif choice == "H":
             _print_help()

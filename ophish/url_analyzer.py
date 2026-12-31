@@ -1,56 +1,10 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import Any, Dict, List, datetime, difflib, ipaddress, re, socket, ssl, unicodedata, unquote, urlparse
+from .deps import Any, Dict, List, datetime, ipaddress, re, socket, ssl, unicodedata, unquote, urlparse
 from .config import _cfg, bs4_mod, dns_mod, requests_mod, whois_mod
 from .intel import _ct_checker, _threat_apis
-from .ioc import LEGIT_DOMAINS, PHISH_IOC_DB, URL_SHORTENERS
+from .ioc import FREE_HOSTING, GENERIC_BRANDS, KNOWN_HOSTS, KNOWN_PAGES, LEGIT_DOMAINS, PHISH_IOC_DB, TRUSTED_DOMAINS, URL_SHORTENERS
 from .risk import RiskScore
 from .ui import log
-from .utils import levenshtein, normalize_unicode, punycode_decode, shannon_entropy
+from .utils import is_trusted, levenshtein, normalize_unicode, punycode_decode, registered_domain, shannon_entropy
 
 # ══════════════════════════════════════════════════════════════════════════════
 #   URL ANALYSER v2
@@ -116,6 +70,7 @@ class URLAnalyser:
             "risk_score":     0,
             "verdict":        "UNKNOWN",
             "findings":       [],
+            "error":          None,
         }
 
         try:
@@ -128,31 +83,38 @@ class URLAnalyser:
                 "fragment": parsed.fragment,
                 "port":     parsed.port,
             }
-            host   = parsed.netloc.lower()
-            domain = host.replace("www.", "").split(":")[0]
+            domain = re.sub(r"^www\.", "", (parsed.hostname or "").rstrip("."))
+            if not domain:
+                raise ValueError("no host name in this address")
+            result["trusted"] = is_trusted(domain)
 
-            # ── Shannon entropy of full URL ──────────────────────────
             ent = shannon_entropy(url)
             result["entropy"] = round(ent, 2)
-            if ent > 4.5:
-                rs.add(20, f"High URL entropy ({ent:.2f}) — likely obfuscated",
-                       "", "high", tag="entropy")
-            elif ent > 3.8:
-                rs.add(8, f"Elevated URL entropy ({ent:.2f})",
-                       "", "medium", tag="entropy")
 
-            # ── IDN / Punycode detection ─────────────────────────────
+            # These hold for every address
+            self._check_known_bad(url, domain, rs)
+            self._check_structure(url, parsed, domain, rs)
+            self._check_ip_url(domain, rs)
             self._check_idn(domain, rs)
 
-            # ── Static checks ────────────────────────────────────────
-            self._check_structure(url, parsed, domain, rs)
-            self._check_brand_impersonation(url, domain, rs)
-            self._check_tld(domain, rs)
-            self._check_homoglyphs(domain, rs)
-            self._check_typosquatting(domain, rs)
-            self._check_shortener(domain, rs)
-            self._check_ip_url(parsed, rs)
-            self._check_url_patterns(url, rs)
+            if result["trusted"]:
+                rs.add(-5, "Trusted domain", registered_domain(domain), "info", tag="trusted")
+            else:
+                # ── Shannon entropy of full URL ──────────────────────
+                if ent > 4.5:
+                    rs.add(20, f"High URL entropy ({ent:.2f}) — likely obfuscated",
+                           "", "high", tag="entropy")
+                elif ent > 3.8:
+                    rs.add(8, f"Elevated URL entropy ({ent:.2f})",
+                           "", "medium", tag="entropy")
+                # docs.google.com is Google, whoever wrote the document
+                if registered_domain(domain) not in TRUSTED_DOMAINS:
+                    self._check_brand_impersonation(domain, rs)
+                    self._check_homoglyphs(domain, rs)
+                self._check_hosting(domain, rs)
+                self._check_tld(domain, rs)
+                self._check_shortener(domain, rs)
+                self._check_url_patterns(url, rs)
 
             if deep:
                 # ── Network checks ───────────────────────────────────
@@ -160,17 +122,18 @@ class URLAnalyser:
                 result["dns"] = dns_info
                 self._score_dns(dns_info, domain, rs)
 
-                ssl_info = self._check_ssl(domain, parsed.scheme)
+                ssl_info = self._check_ssl(domain, parsed.scheme, parsed.port or 443)
                 result["ssl"] = ssl_info
                 self._score_ssl(ssl_info, rs)
 
-                whois_info = self._check_whois(domain)
-                result["whois"] = whois_info
-                self._score_whois(whois_info, rs)
+                if not result["trusted"]:
+                    whois_info = self._check_whois(registered_domain(domain))
+                    result["whois"] = whois_info
+                    self._score_whois(whois_info, rs)
 
-                ct_info = _ct_checker.check(domain)
-                result["ct_log"] = ct_info
-                self._score_ct(ct_info, rs)
+                    ct_info = _ct_checker.check(registered_domain(domain))
+                    result["ct_log"] = ct_info
+                    self._score_ct(ct_info, rs)
 
                 redirects = self._follow_redirects(url)
                 result["redirects"] = redirects
@@ -179,7 +142,8 @@ class URLAnalyser:
                 final_url = redirects[-1] if redirects else url
                 html_info = self._analyse_html(final_url)
                 result["html_analysis"] = html_info
-                self._score_html(html_info, rs)
+                if not is_trusted(urlparse(final_url).hostname or ""):
+                    self._score_html(html_info, rs)
 
                 # ── API enrichment ───────────────────────────────────
                 vt   = _threat_apis.virustotal_url(url)
@@ -205,11 +169,11 @@ class URLAnalyser:
                         break
 
         except Exception as e:
-            result["error"] = str(e)
+            result["error"] = str(e) or type(e).__name__
             log.warning(f"URL analysis error for {raw_url}: {e}")
 
         result["risk_score"] = rs.score
-        result["verdict"]    = rs.verdict
+        result["verdict"]    = "ERROR" if result["error"] and not rs.score else rs.verdict
         result["findings"]   = rs.findings
         result["_rs"]        = rs
 
@@ -218,17 +182,20 @@ class URLAnalyser:
 
     @staticmethod
     def _normalise(url: str) -> str:
-        url = url.strip().rstrip("/.")
-        if not url.startswith(("http://", "https://", "ftp://", "data:")):
+        url = "".join(c for c in url.strip() if c.isprintable())
+        if not re.match(r"(https?|ftp)://|data:", url, re.I):
             url = "https://" + url
-        # Decode double-encoding
-        try:
-            decoded = unquote(url)
-            if decoded != url:
-                url = decoded
-        except Exception:
-            pass
         return url
+
+    def _check_known_bad(self, url: str, domain: str, rs: RiskScore):
+        """Own blacklist and feeds: whole hosts, or exactly one page."""
+        parts = domain.split(".")
+        host  = next((h for n in range(len(parts) - 1)
+                      if (h := ".".join(parts[n:])) in KNOWN_HOSTS), "")
+        page  = re.sub(r"^[a-z]+://(www\.)?", "", url.lower()).split("#")[0].rstrip("/")
+        if host or page in KNOWN_PAGES:
+            rs.add(100, "⛔ KNOWN PHISHING ADDRESS",
+                   host or page[:80], "critical", tag="known_bad")
 
     def _check_idn(self, domain: str, rs: RiskScore):
         if "xn--" in domain:
@@ -238,7 +205,7 @@ class URLAnalyser:
                    "critical", tag="idn")
         # Check for mixed scripts
         scripts = set()
-        for ch in domain:
+        for ch in punycode_decode(domain):
             if ch.isalpha():
                 try:
                     name = unicodedata.name(ch, "")
@@ -254,7 +221,7 @@ class URLAnalyser:
 
     def _check_structure(self, url: str, parsed, domain: str, rs: RiskScore):
         parts = domain.split(".")
-        subdomain_count = len(parts) - 2
+        subdomain_count = len(parts) - len(registered_domain(domain).split("."))
         if subdomain_count > 3:
             rs.add(22, f"Excessive subdomains ({subdomain_count})",
                    domain[:60], "high", tag="structure")
@@ -279,15 +246,15 @@ class URLAnalyser:
 
         # Digit density
         digits = sum(1 for c in parts[0] if c.isdigit())
-        if digits >= 4:
+        if digits >= 4 and not domain.replace(".", "").isdigit():
             rs.add(14, f"Digit-heavy subdomain ({digits} digits)",
                    "", "medium", tag="structure")
 
-        if "@" in url:
+        if parsed.username is not None:
             rs.add(40, "Credentials / @ in URL — hides true destination",
                    url[:80], "critical", tag="structure")
 
-        if url.count("//") > 1:
+        if "//" in parsed.path:
             rs.add(22, "Double-slash obfuscation", url[:80], "high", tag="structure")
 
         if parsed.port and parsed.port not in (80, 443, 8080, 8443):
@@ -296,15 +263,19 @@ class URLAnalyser:
 
         # Open redirect params
         for param in PHISH_IOC_DB["open_redirect_params"]:
-            pattern = re.compile(rf"{param}=https?://", re.I)
-            if pattern.search(url):
+            m = re.search(rf"[?&]{param}=(https?(?:://|%3A%2F%2F)[^&#]+)", url, re.I)
+            target = urlparse(unquote(m.group(1))).hostname if m else ""
+            if target and registered_domain(target) != registered_domain(domain) \
+                    and not is_trusted(target):
                 rs.add(28, f"Open redirect parameter: {param}",
                        url[:80], "critical", tag="redirect")
                 break
 
         # Heavy URL encoding
-        if url.count("%") > 8:
-            rs.add(18, f"Heavy URL encoding ({url.count('%')} encoded chars)",
+        # %61 for "a" hides text; other letters and symbols have to be encoded
+        hidden = len(re.findall(r"%(?:4[1-9a-f]|5[0-9a]|6[1-9a-f]|7[0-9a]|3[0-9]|2e)", url, re.I))
+        if hidden > 3:
+            rs.add(18, f"Heavy URL encoding ({hidden} plain characters encoded)",
                    "May hide real destination", "high", tag="structure")
 
         # Data URI
@@ -321,33 +292,33 @@ class URLAnalyser:
             rs.add(20, f"Multiple sensitive keywords in path",
                    ", ".join(found_kw[:5]), "high", tag="content")
 
-    def _check_brand_impersonation(self, url: str, domain: str, rs: RiskScore):
-        for brand, variants in PHISH_IOC_DB["brand_keywords"].items():
-            for variant in variants:
-                if variant in domain:
-                    real = next((d for d in LEGIT_DOMAINS if brand in d), None)
-                    if real and domain == real:
-                        rs.add(-5, f"Legitimate {brand} domain",
-                               domain, "info", tag="brand")
-                    else:
-                        high_value = {"paypal", "apple", "google", "microsoft",
-                                      "amazon", "bank", "crypto"}
-                        pts = 40 if brand in high_value else 28
-                        rs.add(pts, f"Brand impersonation: {brand.upper()}",
-                               f"'{variant}' in domain '{domain}'",
-                               "critical", tag="brand")
-                    break
+    @staticmethod
+    def _word_in(word: str, domain: str) -> bool:
+        """Short words count only on their own: "ups" is not in "startups"."""
+        if len(word) >= 6:
+            return word in domain
+        return re.search(rf"(^|[^a-z]){re.escape(word)}($|[^a-z])", domain) is not None
 
-        # Known phish domains
-        for phish_domain in PHISH_IOC_DB["known_phish_domains"]:
-            if phish_domain in domain or domain in phish_domain:
-                rs.add(100, "⛔ KNOWN PHISHING DOMAIN",
-                       phish_domain, "critical", tag="known_bad")
-                break
+    def _check_brand_impersonation(self, domain: str, rs: RiskScore):
+        words = []
+        name  = domain[:domain.rfind(".")]
+        for brand, variants in PHISH_IOC_DB["brand_keywords"].items():
+            found = [v for v in variants if self._word_in(v, name)]
+            if brand in GENERIC_BRANDS:
+                words += found
+            elif found:
+                high_value = {"paypal", "apple", "google", "microsoft", "amazon"}
+                rs.add(40 if brand in high_value else 28,
+                       f"Brand impersonation: {brand.upper()}",
+                       f"'{found[0]}' in domain '{domain}'", "critical", tag="brand")
+        # One such word is common (a bank has "bank" in its name), several are not
+        if words:
+            rs.add(12 if len(words) == 1 else 40, "Sensitive words in domain",
+                   ", ".join(words[:5]), "low" if len(words) == 1 else "critical", tag="brand")
 
     def _check_tld(self, domain: str, rs: RiskScore):
         for tld in PHISH_IOC_DB["suspicious_tlds"]:
-            if domain.endswith(tld):
+            if domain.endswith("." + tld.lstrip(".")):
                 rs.add(15, f"Suspicious TLD: {tld}",
                        domain, "medium", tag="tld")
                 break
@@ -356,55 +327,53 @@ class URLAnalyser:
                    "Heavily used in phishing campaigns", "high", tag="tld")
 
     def _check_homoglyphs(self, domain: str, rs: RiskScore):
-        domain_clean = domain.split(".")[0].lower()
-        # ASCII digit homoglyphs
-        normalised = domain_clean
-        for digit, letter in PHISH_IOC_DB["homoglyphs"].items():
-            normalised = normalised.replace(str(digit), letter)
-        # Unicode normalization
-        normalised = normalize_unicode(normalised)
+        """The registered name is a look-alike or typing error of a known one."""
+        name = registered_domain(domain).split(".")[0]
+        if name.startswith("xn--"):
+            name = punycode_decode(name)
+        plain = normalize_unicode(name)
+        forms = {plain}
+        for letter in ("l", "i"):               # 1 stands for both
+            text = plain.replace("1", letter)
+            for sign, meant in PHISH_IOC_DB["homoglyphs"].items():
+                text = text.replace(sign, meant)
+            forms.add(text)
+        legit_names = {d.split(".")[0] for d in LEGIT_DOMAINS}
+        if name in legit_names:
+            rs.add(28, f"Known name under another ending: {name.upper()}", domain, "high", tag="homoglyph")
+            return
+        for legit in sorted(legit_names, key=len, reverse=True):
+            if legit in forms:
+                rs.add(50, f"Homoglyph: impersonates {legit.upper()}",
+                       f"'{name}' reads like '{legit}'", "critical", tag="homoglyph")
+                return
+        for legit in sorted(legit_names, key=len, reverse=True):
+            if len(legit) < 5:
+                continue                        # too short to tell an error from another name
+            lev = min(levenshtein(form, legit) for form in forms)
+            if lev == 1 or lev == 2 and len(legit) >= 8:
+                rs.add(35, f"Typosquatting: '{name}' vs '{legit}'",
+                       f"Edit distance: {lev}", "high", tag="typosquat")
+                return
 
-        for legit in LEGIT_DOMAINS:
-            legit_name = legit.split(".")[0]
-            if not legit_name:
-                continue
-            # SequenceMatcher ratio
-            ratio = difflib.SequenceMatcher(None, normalised, legit_name).ratio()
-            # Levenshtein distance
-            lev   = levenshtein(normalised, legit_name)
-            if ratio > 0.82 and normalised != legit_name and lev <= 2:
-                rs.add(50, f"Homoglyph/typosquat: impersonates {legit_name.upper()}",
-                       f"'{domain_clean}' ≈ '{legit_name}' (lev={lev})",
-                       "critical", tag="homoglyph")
-                break
-            elif 0.75 < ratio < 1.0 and normalised != legit_name and lev <= 3:
-                rs.add(35, f"Possible homoglyph attack on {legit_name.upper()}",
-                       f"'{domain_clean}' looks like '{legit_name}'",
-                       "high", tag="homoglyph")
-                break
-
-    def _check_typosquatting(self, domain: str, rs: RiskScore):
-        """Check if domain is a generated typosquat of a legitimate brand."""
-        base = domain.split(".")[0].lower()
-        for legit in LEGIT_DOMAINS:
-            legit_base = legit.split(".")[0]
-            if legit_base == base:
-                break  # exact match — handled by brand check
-            lev = levenshtein(base, legit_base)
-            # Only flag close misses on short-to-medium brand names
-            if 1 <= lev <= 2 and len(legit_base) >= 4:
-                if difflib.SequenceMatcher(None, base, legit_base).ratio() > 0.80:
-                    rs.add(30, f"Typosquatting: '{base}' vs '{legit_base}'",
-                           f"Edit distance: {lev}", "high", tag="typosquat")
-                    break
+    def _check_hosting(self, domain: str, rs: RiskScore):
+        parts = domain.split(".")
+        host  = next((h for n in (2, 3) if (h := ".".join(parts[-n:])) in FREE_HOSTING), "")
+        if host and domain != host:
+            rs.add(20, f"Free hosting platform: {host}",
+                   "Anybody can publish there", "medium", tag="hosting")
+        # login.yahoo.com.example.org: a second ending in front of the real domain
+        front = parts[:-len(registered_domain(domain).split("."))]
+        if any(p in ("com", "net", "org", "gov") for p in front[1:]):
+            rs.add(30, "Another domain name inside the host name",
+                   domain[:60], "critical", tag="structure")
 
     def _check_shortener(self, domain: str, rs: RiskScore):
         if domain in URL_SHORTENERS:
             rs.add(22, f"URL shortener hides destination",
                    domain, "medium", tag="shortener")
 
-    def _check_ip_url(self, parsed, rs: RiskScore):
-        host = parsed.netloc.split(":")[0]
+    def _check_ip_url(self, host: str, rs: RiskScore):
         try:
             addr = ipaddress.ip_address(host)
             rs.add(38, "IP address used instead of domain name",
@@ -431,8 +400,10 @@ class URLAnalyser:
             ips = socket.getaddrinfo(domain, None)
             info["ips"]      = list({r[4][0] for r in ips})
             info["resolved"] = True
-        except socket.gaierror as e:
+        except (OSError, UnicodeError) as e:
             info["error"] = str(e)
+            # only a clear "no such name" says something about the domain
+            info["missing"] = getattr(e, "errno", None) in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5))
             return info
 
         if dns_mod:
@@ -453,6 +424,9 @@ class URLAnalyser:
 
     def _score_dns(self, dns: dict, domain: str, rs: RiskScore):
         if not dns.get("resolved"):
+            if not dns.get("missing"):
+                rs.add(0, "DNS lookup failed — not checked", dns.get("error") or "", "info", tag="dns")
+                return
             rs.add(32, "Domain does not resolve — possible new/disposable domain",
                    "", "high", tag="dns")
             return
@@ -462,17 +436,13 @@ class URLAnalyser:
                 if addr.is_private:
                     rs.add(45, "Domain resolves to private/internal IP",
                            ip, "critical", tag="dns")
-                # Hosting in high-risk ASN regions (heuristic)
-                first_octet = int(ip.split(".")[0])
-                if first_octet in range(1, 10):
-                    rs.add(5, "Unusual IP range", ip, "low", tag="dns")
             except Exception:
                 pass
         # Bullet-proof / single-IP hosting
         if len(dns.get("ips", [])) == 1:
             rs.add(3, "Single IP resolution (no redundancy)", "", "info", tag="dns")
 
-    def _check_ssl(self, domain: str, scheme: str) -> dict:
+    def _check_ssl(self, domain: str, scheme: str, port: int = 443) -> dict:
         info: Dict[str, Any] = {
             "has_ssl": scheme == "https",
             "valid": False, "subject": {}, "issuer": {},
@@ -485,7 +455,7 @@ class URLAnalyser:
         try:
             ctx = ssl.create_default_context()
             with ctx.wrap_socket(
-                socket.create_connection((domain, 443), timeout=self.timeout),
+                socket.create_connection((domain, port), timeout=self.timeout),
                 server_hostname=domain
             ) as sock:
                 cert = sock.getpeercert()
@@ -500,15 +470,16 @@ class URLAnalyser:
                     info["days_left"] = (exp - datetime.datetime.utcnow()).days
 
                 cn = info["subject"].get("commonName", "")
-                if cn and cn == info["issuer"].get("commonName", "different"):
-                    info["self_signed"] = True
                 if cn.startswith("*"):
                     info["wildcard"] = True
 
                 info["san"] = [s[1] for s in cert.get("subjectAltName", [])
                                if s[0] == "DNS"]
         except ssl.SSLCertVerificationError as e:
-            info["error"] = f"SSL verification failed: {e}"
+            info["error"] = f"{e.verify_message}"
+            info["rejected"] = True
+            info["self_signed"] = e.verify_code in (18, 19)
+            info["expired"] = e.verify_code == 10
         except Exception as e:
             info["error"] = str(e)
         return info
@@ -518,19 +489,24 @@ class URLAnalyser:
             rs.add(22, "No HTTPS — plaintext / credential exposure",
                    "Credentials sent unencrypted", "high", tag="ssl")
             return
-        if not ssl_info.get("valid"):
-            rs.add(32, "SSL certificate invalid or error",
-                   ssl_info.get("error", "")[:60], "high", tag="ssl")
+        if ssl_info.get("expired"):
+            rs.add(40, "SSL certificate EXPIRED", "", "critical", tag="ssl")
             return
         if ssl_info.get("self_signed"):
-            rs.add(28, "Self-signed SSL certificate",
+            rs.add(32, "Self-signed SSL certificate",
                    "", "high", tag="ssl")
+            return
+        if ssl_info.get("rejected"):
+            rs.add(32, "SSL certificate invalid",
+                   (ssl_info.get("error") or "")[:60], "high", tag="ssl")
+            return
+        if not ssl_info.get("valid"):
+            rs.add(0, "No TLS connection — certificate not checked",
+                   (ssl_info.get("error") or "")[:60], "info", tag="ssl")
+            return
         days = ssl_info.get("days_left")
         if days is not None:
-            if days < 0:
-                rs.add(40, f"SSL certificate EXPIRED ({abs(days)} days ago)",
-                       "", "critical", tag="ssl")
-            elif days < 7:
+            if days < 7:
                 rs.add(18, f"SSL expiring in {days} days",
                        "", "medium", tag="ssl")
         issuer = ssl_info.get("issuer", {}).get("organizationName", "")
@@ -552,8 +528,10 @@ class URLAnalyser:
 
             def _dt(val):
                 if isinstance(val, list):
-                    val = val[0]
-                return val if isinstance(val, datetime.datetime) else None
+                    val = val[0] if val else None
+                if not isinstance(val, datetime.datetime):
+                    return None
+                return val.astimezone(datetime.timezone.utc).replace(tzinfo=None) if val.tzinfo else val
 
             created = _dt(getattr(w, "creation_date", None))
             expires = _dt(getattr(w, "expiration_date", None))
@@ -580,8 +558,9 @@ class URLAnalyser:
     def _score_whois(self, whois: dict, rs: RiskScore):
         age = whois.get("age_days")
         if age is None:
-            rs.add(10, "WHOIS lookup failed or hidden",
-                   "", "info", tag="whois")
+            rs.add(0, "No registration date available — age not checked",
+                   (whois.get("error") or "").splitlines()[0][:60] if whois.get("error") else "",
+                   "info", tag="whois")
             return
         if age < 7:
             rs.add(48, f"Domain registered {age} days ago — EXTREMELY new",
@@ -623,9 +602,9 @@ class URLAnalyser:
                 stream=True, verify=False
             )
             for r in resp.history:
-                if r.url and r.url not in chain:
+                if r.url and r.url.rstrip("/") not in [u.rstrip("/") for u in chain]:
                     chain.append(r.url)
-            if resp.url and resp.url not in chain:
+            if resp.url and resp.url.rstrip("/") not in [u.rstrip("/") for u in chain]:
                 chain.append(resp.url)
         except Exception:
             pass
@@ -644,14 +623,15 @@ class URLAnalyser:
                    "", "medium", tag="redirect")
 
         if len(chain) > 1:
-            src_host = urlparse(chain[0]).netloc
-            dst_host = urlparse(chain[-1]).netloc
-            if src_host and dst_host and src_host != dst_host:
+            src_host = registered_domain(urlparse(chain[0]).hostname or "")
+            dst_host = registered_domain(urlparse(chain[-1]).hostname or "")
+            if src_host and dst_host and src_host != dst_host \
+                    and not (is_trusted(src_host) and is_trusted(dst_host)):
                 rs.add(18, "Cross-domain redirect",
                        f"{src_host} → {dst_host}", "medium", tag="redirect")
             # Redirect to IP
             final = chain[-1]
-            host  = urlparse(final).netloc.split(":")[0]
+            host  = urlparse(final).hostname or ""
             try:
                 ipaddress.ip_address(host)
                 rs.add(25, "Redirect leads to IP address",
@@ -719,11 +699,9 @@ class URLAnalyser:
                     if re.search(r"eval\s*\(|atob\s*\(|unescape\s*\(|fromCharCode",
                                  text, re.I):
                         js_flags.add("obfuscated JS")
-                    if re.search(r"window\.location\s*=", text, re.I):
-                        js_flags.add("JS redirect")
-                    if re.search(r"document\.cookie", text, re.I):
-                        js_flags.add("cookie harvesting")
-                    if re.search(r"(keydown|keyup|keypress).*send|xhr\.(open|send)",
+                    if re.fullmatch(r"\s*(window\.|document\.)?location(\.href)?\s*=[^;]+;?\s*", text, re.I):
+                        js_flags.add("JS redirect")     # the script does nothing else
+                    if re.search(r"(keydown|keyup|keypress)[^\n]{0,200}(\.send\(|fetch\(|sendBeacon)",
                                  text, re.I):
                         js_flags.add("keylogger pattern")
                 info["suspicious_js"] = list(js_flags)

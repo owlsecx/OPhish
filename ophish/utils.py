@@ -1,52 +1,5 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import Counter, List, math, unicodedata, urlparse
-from .config import tld_mod
-from .ioc import PHISH_IOC_DB
+from .deps import Counter, math, unicodedata
+from .ioc import FREE_HOSTING, PHISH_IOC_DB, TRUSTED_DOMAINS, USER_CONTENT_HOSTS
 
 # ══════════════════════════════════════════════════════════════════════════════
 #   UTILITY FUNCTIONS
@@ -77,10 +30,13 @@ def levenshtein(s1: str, s2: str) -> int:
 
 def punycode_decode(domain: str) -> str:
     """Decode punycode/IDN domain to unicode."""
-    try:
-        return domain.encode("ascii").decode("idna")
-    except Exception:
-        return domain
+    out = []
+    for label in domain.split("."):
+        try:
+            out.append(label[4:].encode("ascii").decode("punycode") if label.startswith("xn--") else label)
+        except UnicodeError:
+            out.append(label)
+    return ".".join(out)
 
 def normalize_unicode(text: str) -> str:
     """Normalize unicode characters (NFKC) and replace known homoglyphs."""
@@ -89,37 +45,27 @@ def normalize_unicode(text: str) -> str:
         text = text.replace(uc, replacement)
     return text
 
-def extract_domain(url: str) -> str:
-    """Safely extract registered domain from URL."""
-    try:
-        if tld_mod:
-            import tldextract
-            ext = tldextract.extract(url)
-            if ext.domain and ext.suffix:
-                return f"{ext.domain}.{ext.suffix}"
-        parsed = urlparse(url)
-        return parsed.netloc.lower().replace("www.", "")
-    except Exception:
-        return ""
+SECOND_LEVEL = {"co", "com", "net", "org", "gov", "ac", "edu", "or", "ne", "go", "gob", "nom", "mil", "gv"}
 
-def generate_typosquats(domain: str) -> List[str]:
-    """Generate common typosquatting variations of a domain."""
-    name, _, tld = domain.partition(".")
-    typos = set()
-    # Adjacent key swaps
-    for i in range(len(name) - 1):
-        t = list(name)
-        t[i], t[i+1] = t[i+1], t[i]
-        typos.add("".join(t) + "." + tld)
-    # Missing char
-    for i in range(len(name)):
-        typos.add(name[:i] + name[i+1:] + "." + tld)
-    # Double char
-    for i in range(len(name)):
-        typos.add(name[:i] + name[i] + name[i:] + "." + tld)
-    # Common substitutions
-    subs = {"o": "0", "i": "1", "e": "3", "a": "4", "s": "5"}
-    for c, r in subs.items():
-        typos.add(name.replace(c, r) + "." + tld)
-    typos.discard(domain)
-    return list(typos)[:20]
+
+def registered_domain(host: str) -> str:
+    """shop.example.co.uk → example.co.uk; IP addresses stay as they are."""
+    host  = host.lower().strip(".")
+    parts = host.split(".")
+    if host.replace(".", "").isdigit() or ":" in host:
+        return host
+    if any(".".join(parts[-n:]) in FREE_HOSTING for n in (2, 3)):
+        size = next(n for n in (2, 3) if ".".join(parts[-n:]) in FREE_HOSTING)
+        return ".".join(parts[-size - 1:])      # each customer is on his own
+    keep = 3 if len(parts) > 2 and len(parts[-1]) == 2 and parts[-2] in SECOND_LEVEL else 2
+    return ".".join(parts[-keep:])
+
+
+def is_trusted(host: str) -> bool:
+    """A domain of the trusted list, but not a place where anybody publishes."""
+    host = host.lower().strip(".")
+    if any(host == h or host.endswith("." + h) for h in USER_CONTENT_HOSTS):
+        return False
+    parts = host.split(".")
+    return any(".".join(parts[n:]) in TRUSTED_DOMAINS for n in range(len(parts) - 1))
+

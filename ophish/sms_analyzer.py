@@ -1,50 +1,4 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import ET, List, Path, Tuple, csv, json, re, unicodedata
+from .deps import ET, List, Path, Tuple, csv, json, re, sys, unicodedata
 from .ioc import PHISH_IOC_DB
 from .risk import RiskScore
 from .ui import C, color
@@ -148,13 +102,19 @@ class SMSAnalyser:
         patterns = [
             r"https?://[^\s<>\"']+",
             r"www\.[a-zA-Z0-9\-]+\.[a-zA-Z]{2,}[^\s<>\"']*",
-            r"[a-zA-Z0-9\-]+\.(tk|ml|ga|cf|gq|xyz|top|click|live|online)[^\s]*",
+            r"(?<![/.@\w-])(?:[a-zA-Z0-9\-]+\.)+(?:tk|ml|ga|cf|gq|xyz|top|click|live|online|site|icu|info|com|net|org)\b(?:/[^\s<>\"']*)?",
         ]
         urls = []
         for p in patterns:
             urls.extend(re.findall(p, text, re.I))
-        seen = set()
-        return [u for u in urls if not (u in seen or seen.add(u))]
+        clean, seen = [], set()
+        for url in urls:
+            url = url.rstrip(".,;:!?)]}'\"")
+            key = re.sub(r"^https?://", "", url.lower())
+            if key not in seen:
+                seen.add(key)
+                clean.append(url)
+        return clean
 
     def _score_sender(self, sender: str) -> Tuple[int, str]:
         if not sender or sender == "unknown":
@@ -180,24 +140,25 @@ class SMSAnalyser:
             else:
                 msgs = self._load_txt(path)
         except Exception as e:
-            print(color(f"  [✘] Failed to load {path}: {e}", C.RED))
+            print(color(f"  [✘] Failed to load {path}: {e}", C.RED), file=sys.stderr)
+            raise ValueError(f"{path}: {e}") from None
         return msgs
 
     def _load_json(self, path: str) -> List[dict]:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         if isinstance(data, dict) and "sms" in data:
-            return [{"text": m.get("body", ""), "sender": m.get("address", "")}
+            return [{"text": str(m.get("body") or ""), "sender": str(m.get("address") or "")}
                     for m in data["sms"]]
         if isinstance(data, list):
-            return [{"text": m.get("body", m.get("text", "")),
-                     "sender": m.get("address", m.get("sender", ""))}
-                    for m in data]
-        return []
+            return [{"text": str(m.get("body", m.get("text", "")) or ""),
+                     "sender": str(m.get("address", m.get("sender", "")) or "")}
+                    for m in data if isinstance(m, dict)]
+        raise ValueError("no list of messages in this JSON file")
 
     def _load_csv(self, path: str) -> List[dict]:
         msgs = []
-        with open(path, encoding="utf-8", newline="") as f:
+        with open(path, encoding="utf-8-sig", newline="") as f:
             reader = csv.DictReader(f)
             for row in reader:
                 body = row.get("body") or row.get("text") or row.get("message", "")
@@ -215,7 +176,7 @@ class SMSAnalyser:
 
     def _load_txt(self, path: str) -> List[dict]:
         msgs = []
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if line:

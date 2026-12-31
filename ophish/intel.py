@@ -1,51 +1,6 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
 from .deps import Optional, base64, re
 from .config import VERSION, _cfg, dns_mod, requests_mod
+from .utils import registered_domain
 
 # ══════════════════════════════════════════════════════════════════════════════
 #   EXTERNAL API INTEGRATIONS
@@ -57,14 +12,12 @@ class ThreatAPIs:
     - VirusTotal
     - Google Safe Browsing
     - AbuseIPDB
-    - URLScan.io
     """
 
     def __init__(self):
         self.vt_key    = _cfg.get("api", "virustotal_key",   fallback="").strip()
         self.gsb_key   = _cfg.get("api", "safebrowsing_key", fallback="").strip()
         self.abuse_key = _cfg.get("api", "abuseipdb_key",    fallback="").strip()
-        self.us_key    = _cfg.get("api", "urlscan_key",      fallback="").strip()
         self.timeout   = int(_cfg.get("general", "timeout",  fallback="8"))
         self._sess     = None
         if requests_mod:
@@ -157,29 +110,6 @@ class ThreatAPIs:
             pass
         return result
 
-    def urlscan_submit(self, url: str) -> dict:
-        """Submit URL to urlscan.io for scanning."""
-        result = {"available": False, "uuid": "", "result_url": ""}
-        if not self.us_key or not self._sess:
-            return result
-        try:
-            r = self._sess.post(
-                "https://urlscan.io/api/v1/scan/",
-                headers={"API-Key": self.us_key, "Content-Type": "application/json"},
-                json={"url": url, "visibility": "private"},
-                timeout=self.timeout
-            )
-            if r.status_code == 200:
-                data = r.json()
-                result.update({
-                    "available":  True,
-                    "uuid":       data.get("uuid", ""),
-                    "result_url": data.get("result", ""),
-                })
-        except Exception:
-            pass
-        return result
-
 _threat_apis = ThreatAPIs()
 
 
@@ -189,14 +119,12 @@ _threat_apis = ThreatAPIs()
 
 class CTLogChecker:
     """
-    Checks crt.sh for historical SSL certificates of a domain.
-    Very new domains with no CT history are suspicious.
+    Checks the public Certificate Transparency logs for certificates of a
+    domain (Cert Spotter, else crt.sh). No history at all is suspicious.
     """
 
     def __init__(self):
-        self._sess = None
-        if requests_mod:
-            self._sess = requests_mod.Session()
+        self._sess = requests_mod.Session() if requests_mod else None
         self.timeout = int(_cfg.get("general", "timeout", fallback="8"))
 
     def check(self, domain: str) -> dict:
@@ -204,22 +132,20 @@ class CTLogChecker:
                   "oldest": None, "newest": None}
         if not self._sess:
             return result
-        try:
-            r = self._sess.get(
-                f"https://crt.sh/?q={domain}&output=json",
-                timeout=self.timeout
-            )
-            if r.status_code == 200:
-                certs = r.json()
-                result["available"]   = True
-                result["cert_count"]  = len(certs)
-                if certs:
-                    dates = [c.get("not_before","") for c in certs if c.get("not_before")]
-                    dates.sort()
-                    result["oldest"] = dates[0] if dates else None
-                    result["newest"] = dates[-1] if dates else None
-        except Exception:
-            pass
+        for url, params in (
+                ("https://api.certspotter.com/v1/issuances",
+                 {"domain": domain, "include_subdomains": "true"}),
+                ("https://crt.sh/", {"q": domain, "output": "json"})):
+            try:
+                r = self._sess.get(url, params=params, timeout=self.timeout)
+                certs = r.json() if r.status_code == 200 else None
+            except (requests_mod.RequestException, ValueError):
+                continue
+            if isinstance(certs, list):
+                dates = sorted(c["not_before"] for c in certs if c.get("not_before"))
+                return {"available": True, "cert_count": len(certs),
+                        "oldest": dates[0] if dates else None,
+                        "newest": dates[-1] if dates else None}
         return result
 
 _ct_checker = CTLogChecker()
@@ -231,54 +157,48 @@ _ct_checker = CTLogChecker()
 
 class EmailAuthChecker:
     """
-    Checks SPF, DMARC, and DKIM DNS records for a domain.
-    Missing/broken records are significant phishing indicators.
+    Reads the SPF and DMARC records of a sender domain.
+    "checked" is False when DNS did not answer: that says nothing.
     """
 
-    def check_spf(self, domain: str) -> dict:
-        result = {"found": False, "record": "", "pass": False}
+    @staticmethod
+    def _txt(name: str) -> Optional[list]:
+        """TXT records, [] when there are none, None when the lookup failed."""
         if not dns_mod:
-            return result
+            return None
         try:
-            answers = dns_mod.resolve(domain, "TXT")
-            for rdata in answers:
-                txt = str(rdata)
-                if "v=spf1" in txt.lower():
-                    result["found"]  = True
-                    result["record"] = txt[:120]
-                    result["pass"]   = "-all" in txt or "~all" in txt
-                    break
+            return [b"".join(r.strings).decode("utf-8", "replace") for r in dns_mod.resolve(name, "TXT")]
+        except (dns_mod.NXDOMAIN, dns_mod.NoAnswer):
+            return []
         except Exception:
-            pass
+            return None
+
+    def check_spf(self, domain: str) -> dict:
+        result = {"checked": False, "found": False, "record": "", "pass": False}
+        answers = self._txt(domain)
+        if answers is None:
+            return result
+        result["checked"] = True
+        for txt in answers:
+            if txt.lower().startswith("v=spf1"):
+                result.update(found=True, record=txt[:120])
+                result["pass"] = bool(re.search(r"[-~]all\b|redirect=", txt, re.I))
+                break
         return result
 
     def check_dmarc(self, domain: str) -> dict:
-        result = {"found": False, "record": "", "policy": ""}
-        if not dns_mod:
-            return result
-        try:
-            answers = dns_mod.resolve(f"_dmarc.{domain}", "TXT")
-            for rdata in answers:
-                txt = str(rdata)
-                if "v=dmarc1" in txt.lower():
-                    result["found"]  = True
-                    result["record"] = txt[:120]
-                    m = re.search(r"p=(none|quarantine|reject)", txt, re.I)
-                    result["policy"] = m.group(1) if m else "none"
-                    break
-        except Exception:
-            pass
-        return result
-
-    def check_dkim(self, domain: str, selector: str = "default") -> dict:
-        result = {"found": False}
-        if not dns_mod:
-            return result
-        try:
-            dns_mod.resolve(f"{selector}._domainkey.{domain}", "TXT")
-            result["found"] = True
-        except Exception:
-            pass
+        """The own record, else the one of the organisational domain."""
+        result = {"checked": False, "found": False, "record": "", "policy": ""}
+        for name in dict.fromkeys((domain, registered_domain(domain))):
+            answers = self._txt(f"_dmarc.{name}")
+            if answers is None:
+                return result
+            for txt in answers:
+                if txt.lower().startswith("v=dmarc1"):
+                    m = re.search(r"\bp\s*=\s*(none|quarantine|reject)", txt, re.I)
+                    return {"checked": True, "found": True, "record": txt[:120],
+                            "policy": m.group(1).lower() if m else "none"}
+        result["checked"] = True
         return result
 
 _email_auth = EmailAuthChecker()

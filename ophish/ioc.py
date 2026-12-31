@@ -1,50 +1,4 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import Any, Dict, json
+from .deps import Any, Dict, json, re, sys
 from .config import FEED_DIR, IOC_FILE
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -89,13 +43,9 @@ PHISH_IOC_DB: Dict[str, Any] = {
         r"login[-.]?confirm",
         r"update[-.]?info",
         r"\d{1,3}-\d{1,3}-\d{1,3}-\d{1,3}",
-        r"bit\.ly|goo\.gl|tinyurl|t\.co|ow\.ly|rebrand\.ly",
-        r"@\w+\.\w+",
         r"//[^/]*@",
         r"[a-z0-9]{25,}\.(com|net|ru|cn|xyz)",
-        r"\.ru/|\.cn/|\.top/|\.tk/",
-        r"[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}",
-        r"xn--",         # Punycode
+        r"^[^/]*//[^/]*\.(ru|cn|top|tk)(/|$)",
     ],
     "smishing_patterns": [
         r"click here to (avoid|prevent|confirm|verify|update)",
@@ -119,16 +69,11 @@ PHISH_IOC_DB: Dict[str, Any] = {
         r"banking.*suspended",
         r"unusual.*activity.*account",
     ],
-    "known_phish_domains": [
-        "secure-paypal-verify.com", "apple-id-suspended.net",
-        "google-account-recovery.xyz", "amazon-prize-winner.club",
-        "microsoft-security-alert.top", "irs-tax-refund-pending.com",
-        "fedex-parcel-delivery-notice.xyz", "netflix-update-payment.com",
-        "steam-community-offer.com", "discord-nitro-free.xyz",
-    ],
+    # filled from the own blacklist and the feeds folder
+    "known_phish_domains": [],
     "homoglyphs": {
         "0": "o", "1": "l", "3": "e", "4": "a",
-        "5": "s", "6": "b", "7": "t", "8": "b", "@": "a",
+        "5": "s", "6": "b", "7": "t", "8": "b",
         "vv": "w", "rn": "m",
     },
     "unicode_homoglyphs": {
@@ -175,33 +120,90 @@ LEGIT_DOMAINS = {
     "tiktok.com", "snapchat.com", "telegram.org", "signal.org",
 }
 
-# ── Custom IOC loader ──────────────────────────────────────────────────────
-def _load_custom_ioc():
+# Further domains of the same companies, with sign-in pages of their own
+TRUSTED_DOMAINS = LEGIT_DOMAINS | {
+    "microsoftonline.com", "live.com", "office.com", "office365.com", "outlook.com",
+    "steamcommunity.com", "x.com", "amazon.de", "amazon.co.uk", "amazon.fr", "amazon.it",
+    "amazon.es", "amazon.ca", "amazon.co.jp", "amazon.ae", "amazon.sa", "paypal.me", "irs.gov",
+    "googleapis.com", "gstatic.com", "googleblog.com", "android.com", "gravatar.com", "discordapp.com", "ebay.de", "ebay.co.uk",
+}
+
+# On these hosts anybody can publish pages: the owner's good name says nothing
+USER_CONTENT_HOSTS = (
+    "sites.google.com", "docs.google.com", "drive.google.com", "script.google.com",
+    "storage.googleapis.com", "firebasestorage.googleapis.com", "1drv.ms", "onedrive.live.com",
+    "forms.office.com", "sway.office.com", "gist.github.com", "dl.dropboxusercontent.com",
+)
+
+# Free hosting: every name in front of these belongs to somebody else
+FREE_HOSTING = {
+    "pages.dev", "workers.dev", "r2.dev", "vercel.app", "netlify.app", "web.app", "firebaseapp.com",
+    "github.io", "gitlab.io", "blogspot.com", "weebly.com", "wixsite.com", "webflow.io", "gitbook.io",
+    "bolt.host", "amplify.app", "amplifyapp.com", "ondigitalocean.app", "herokuapp.com", "glitch.me",
+    "repl.co", "replit.app", "onrender.com", "surge.sh", "000webhostapp.com", "azurewebsites.net",
+    "trycloudflare.com", "ngrok.io", "ngrok-free.app", "s3.amazonaws.com", "wordpress.com", "carrd.co",
+    "framer.app", "lovable.app", "godaddysites.com", "square.site", "hostingersite.com", "myshopify.com",
+}
+
+# Words about sensitive topics, not brands
+GENERIC_BRANDS = {"bank", "crypto", "gov", "delivery"}
+
+
+def read_custom_ioc() -> Dict[str, Any]:
+    """The user's own lists; a damaged file is reported, not overwritten."""
+    data: Dict[str, Any] = {}
     if IOC_FILE.exists():
-        try:
-            with open(IOC_FILE, encoding="utf-8") as f:
-                custom = json.load(f)
-            for key in ("known_phish_domains", "suspicious_tlds"):
-                if key in custom:
-                    PHISH_IOC_DB[key].extend(custom[key])
-            if "legit_domains" in custom:
-                LEGIT_DOMAINS.update(custom["legit_domains"])
-        except Exception as e:
-            pass
+        data = json.loads(IOC_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("expected an object with lists")
+    for key in ("known_phish_domains", "suspicious_tlds", "legit_domains"):
+        value = data.setdefault(key, [])
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ValueError(f"{key} must be a list of texts")
+    return data
+
+
+def _load_custom_ioc():
+    try:
+        custom = read_custom_ioc()
+    except (OSError, ValueError) as e:
+        print(f"[ophish] {IOC_FILE} not used: {e}", file=sys.stderr)
+        return
+    for key in ("known_phish_domains", "suspicious_tlds"):
+        PHISH_IOC_DB[key].extend(v.strip().lower() for v in custom[key] if v.strip())
+    TRUSTED_DOMAINS.update(v.strip().lower() for v in custom["legit_domains"] if v.strip())
 
 _load_custom_ioc()
 
 # ── Threat feed loader ─────────────────────────────────────────────────────
 def _load_threat_feeds():
-    """Load plain-text threat intelligence feeds from FEED_DIR."""
-    for feed_file in FEED_DIR.glob("*.txt"):
+    """Load plain-text feeds (domains or URLs, one per line) from FEED_DIR."""
+    for feed_file in sorted(FEED_DIR.glob("*.txt")):
         try:
             with open(feed_file, encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     line = line.strip()
                     if line and not line.startswith("#"):
                         PHISH_IOC_DB["known_phish_domains"].append(line.lower())
-        except Exception:
-            pass
+        except OSError as e:
+            print(f"[ophish] {feed_file} not used: {e.strerror}", file=sys.stderr)
 
 _load_threat_feeds()
+
+# Whole hosts and single pages are looked up separately: a feed entry such as
+# https://github.com/x/evil must not condemn all of github.com
+KNOWN_HOSTS: set = set()
+KNOWN_PAGES: set = set()
+
+
+def add_known_bad(entry: str) -> None:
+    text = re.sub(r"^[a-z]+://", "", entry.strip().lower()).split("#")[0].rstrip("/")
+    host, slash, path = text.partition("/")
+    if slash and path:
+        KNOWN_PAGES.add(re.sub(r"^www\.", "", text))
+    elif host:
+        KNOWN_HOSTS.add(re.sub(r"^www\.", "", host))
+
+
+for _entry in PHISH_IOC_DB["known_phish_domains"]:
+    add_known_bad(_entry)

@@ -1,55 +1,10 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import Path, Tuple, re
+from .deps import Path, Tuple, html, re
 from .intel import _email_auth
 from .ioc import PHISH_IOC_DB
 from .risk import RiskScore
 from .sms_analyzer import SMSAnalyser
 from .url_analyzer import URLAnalyser
+from .utils import registered_domain
 
 # ══════════════════════════════════════════════════════════════════════════════
 #   EMAIL ANALYSER
@@ -64,37 +19,40 @@ class EmailAnalyser:
     def __init__(self):
         self.url_analyser = URLAnalyser()
         self.sms_analyser = SMSAnalyser()
+        self.deep = True        # False: no page of a link is opened
 
     def analyse_file(self, path: str) -> dict:
         try:
             import email as email_lib
+            from email import policy
             with open(path, "rb") as f:
-                msg = email_lib.message_from_bytes(f.read())
+                msg = email_lib.message_from_bytes(f.read(), policy=policy.default)
             return self.analyse_message(msg)
         except Exception as e:
-            return {"error": str(e), "risk_score": 0, "verdict": "ERROR"}
+            return {"error": str(e), "risk_score": 0, "verdict": "ERROR", "findings": []}
 
     def analyse_text(self, raw: str) -> dict:
         try:
             import email as email_lib
-            return self.analyse_message(email_lib.message_from_string(raw))
+            from email import policy
+            return self.analyse_message(email_lib.message_from_string(raw, policy=policy.default))
         except Exception as e:
-            return {"error": str(e), "risk_score": 0, "verdict": "ERROR"}
+            return {"error": str(e), "risk_score": 0, "verdict": "ERROR", "findings": []}
 
     def analyse_message(self, msg) -> dict:
         rs = RiskScore()
 
         headers = {
-            "from":        msg.get("From", ""),
-            "to":          msg.get("To", ""),
-            "reply_to":    msg.get("Reply-To", ""),
-            "return_path": msg.get("Return-Path", ""),
-            "subject":     msg.get("Subject", ""),
-            "date":        msg.get("Date", ""),
-            "message_id":  msg.get("Message-ID", ""),
-            "x_mailer":    msg.get("X-Mailer", ""),
-            "received":    msg.get_all("Received") or [],
-            "auth_results":msg.get("Authentication-Results", ""),
+            "from":        str(msg.get("From", "")),
+            "to":          str(msg.get("To", "")),
+            "reply_to":    str(msg.get("Reply-To", "")),
+            "return_path": str(msg.get("Return-Path", "")),
+            "subject":     str(msg.get("Subject", "")),
+            "date":        str(msg.get("Date", "")),
+            "message_id":  str(msg.get("Message-ID", "")),
+            "x_mailer":    str(msg.get("X-Mailer", "")),
+            "received":    [str(h) for h in msg.get_all("Received") or []],
+            "auth_results": " ".join(str(h) for h in msg.get_all("Authentication-Results") or []),
         }
 
         body_text, body_html, attachments = self._extract_parts(msg)
@@ -105,19 +63,22 @@ class EmailAnalyser:
 
         # SPF / DMARC via DNS
         from_domain = self._extract_domain(headers.get("from", ""))
+        spf, dmarc = {}, {}
         if from_domain:
             spf   = _email_auth.check_spf(from_domain)
             dmarc = _email_auth.check_dmarc(from_domain)
-            if not spf.get("found"):
+            if not spf["checked"] or not dmarc["checked"]:
+                rs.add(0, f"SPF / DMARC of {from_domain} not checked", "DNS gave no answer", "info", tag="auth")
+            if spf["checked"] and not spf.get("found"):
                 rs.add(18, f"No SPF record for {from_domain}",
                        "Spoofing risk", "high", tag="auth")
-            elif not spf.get("pass"):
+            elif spf["checked"] and not spf.get("pass"):
                 rs.add(10, f"SPF record exists but no hard fail policy",
                        "", "medium", tag="auth")
-            if not dmarc.get("found"):
+            if dmarc["checked"] and not dmarc.get("found"):
                 rs.add(20, f"No DMARC record for {from_domain}",
                        "Email spoofing not protected", "high", tag="auth")
-            elif dmarc.get("policy") == "none":
+            elif dmarc["checked"] and dmarc.get("policy") == "none":
                 rs.add(8, "DMARC policy is 'none' — not enforced",
                        "", "medium", tag="auth")
 
@@ -125,12 +86,12 @@ class EmailAnalyser:
         urls = []
         for text in [body_text, body_html]:
             if text:
-                urls += self.sms_analyser._extract_urls(text)
+                urls += self.sms_analyser._extract_urls(html.unescape(text) if text is body_html else text)
         urls = list(dict.fromkeys(urls))[:15]
 
         url_results = []
         for url in urls:
-            r = self.url_analyser.analyse(url, deep=True)
+            r = self.url_analyser.analyse(url, deep=self.deep)
             url_results.append(r)
             if r["risk_score"] > 15:
                 rs.add(min(r["risk_score"] // 2, 38),
@@ -141,6 +102,10 @@ class EmailAnalyser:
         self._check_body_content(body_text, rs)
 
         return {
+            "kind":         "email",
+            "input_url":    f"{headers['subject'] or '(no subject)'} — {headers['from']}",
+            "spf":          spf,
+            "dmarc":        dmarc,
             "headers":      headers,
             "subject":      headers["subject"],
             "from_domain":  from_domain,
@@ -160,11 +125,18 @@ class EmailAnalyser:
         for part in msg.walk():
             ct  = part.get_content_type()
             cd  = str(part.get("Content-Disposition", ""))
+            if part.is_multipart():
+                continue
             payload = part.get_payload(decode=True)
+            charset = part.get_content_charset() or "utf-8"
+            try:
+                "".encode(charset)
+            except LookupError:
+                charset = "utf-8"
             if ct == "text/plain" and "attachment" not in cd:
-                body_text += (payload or b"").decode("utf-8", errors="ignore")
+                body_text += (payload or b"").decode(charset, errors="replace")
             elif ct == "text/html" and "attachment" not in cd:
-                body_html += (payload or b"").decode("utf-8", errors="ignore")
+                body_html += (payload or b"").decode(charset, errors="replace")
             elif "attachment" in cd or part.get_filename():
                 attachments.append({
                     "name": part.get_filename() or "unknown",
@@ -175,8 +147,10 @@ class EmailAnalyser:
 
     @staticmethod
     def _extract_domain(addr: str) -> str:
-        m = re.search(r"@([\w.\-]+)", addr)
-        return m.group(1).lower() if m else ""
+        """Domain of the address itself, not of one shown in the display name."""
+        shown = re.sub(r'"[^"]*"', "", addr)
+        m = re.search(r"<[^<>@\s]*@([\w.\-]+)>", shown) or re.search(r"@([\w.\-]+)", shown)
+        return m.group(1).lower().rstrip(".") if m else ""
 
     def _check_headers(self, headers: dict, rs: RiskScore):
         from_addr    = headers.get("from", "")
@@ -187,12 +161,13 @@ class EmailAnalyser:
         reply_domain = self._extract_domain(reply_to)
         rp_domain    = self._extract_domain(return_path)
 
-        if reply_to and from_domain and reply_domain and from_domain != reply_domain:
+        if reply_to and from_domain and reply_domain \
+                and registered_domain(from_domain) != registered_domain(reply_domain):
             rs.add(40, "Reply-To domain differs from From domain",
                    f"From: {from_domain} | Reply-To: {reply_domain}",
                    "critical", tag="header")
 
-        if rp_domain and from_domain and rp_domain != from_domain:
+        if rp_domain and from_domain and registered_domain(rp_domain) != registered_domain(from_domain):
             rs.add(28, "Return-Path domain mismatch",
                    f"From: {from_domain} | RP: {rp_domain}",
                    "high", tag="header")
@@ -262,7 +237,8 @@ class EmailAnalyser:
                        f"Extension: {ext}", "critical", tag="attachment")
             # Double extension
             parts = name.split(".")
-            if len(parts) >= 3 and f".{parts[-1]}" in PHISH_IOC_DB["dangerous_attachment_ext"]:
+            if len(parts) >= 3 and f".{parts[-1]}" in PHISH_IOC_DB["dangerous_attachment_ext"] \
+                    and parts[-2] in ("pdf", "doc", "docx", "xls", "xlsx", "jpg", "jpeg", "png", "txt", "zip", "html", "csv", "mp4"):
                 rs.add(50, f"Double-extension attachment: {att['name']}",
                        "Classic malware delivery trick", "critical", tag="attachment")
             # Very large attachment

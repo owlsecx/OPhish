@@ -1,61 +1,15 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-╔══════════════════════════════════════════════════════════════════════════════╗
-║   ██████╗ ██████╗ ██╗  ██╗██╗███████╗██╗  ██╗                              ║
-║  ██╔═══██╗██╔══██╗██║  ██║██║██╔════╝██║  ██║                              ║
-║  ██║   ██║██████╔╝███████║██║███████╗███████║                              ║
-║  ██║   ██║██╔═══╝ ██╔══██║██║╚════██║██╔══██║                              ║
-║  ╚██████╔╝██║     ██║  ██║██║███████║██║  ██║                              ║
-║   ╚═════╝ ╚═╝     ╚═╝  ╚═╝╚═╝╚══════╝╚═╝  ╚═╝                              ║
-║                                                                              ║
-║   OPHISH — Phishing & Smishing Detection Engine  v1.0                       ║
-║   owlsec.org  ·  part of the O-toolkit                                      ║
-║   Debian Linux Edition — Professional Security Suite                         ║
-╚══════════════════════════════════════════════════════════════════════════════╝
-
-OPHISH v1.0 — Advanced Phishing, Smishing, QRishing & Email Threat Detection
-Designed for Debian-based OS integration as part of the O-toolkit.
-
-New in v1.0:
-  · Async / threaded bulk scanning (10x faster)
-  · VirusTotal API integration (optional)
-  · Google Safe Browsing API integration (optional)
-  · AbuseIPDB integration (optional)
-  · Typosquatting domain generation & detection
-  · IDN / Punycode homoglyph attack detection
-  · Certificate Transparency log checking
-  · DMARC / SPF / DKIM email authentication checks
-  · Shannon entropy URL analysis
-  · Levenshtein distance brand similarity scoring
-  · Machine-learning-style heuristic scoring v2
-  · Rich interactive TUI with live progress bars
-  · CSV / JSON / HTML report export
-  · Config file support (~/.config/ophish/ophish.conf)
-  · Persistent IOC blacklist (user-extendable)
-  · Threat intelligence feed loader (local MISP/plain text)
-  · STDIN pipeline mode (cat urls.txt | ophish --pipe)
-  · Syslog / journald logging for OS integration
-  · Man page compatible --help output
-
-Dependencies (all optional — graceful fallback):
-  pip install requests dnspython python-whois beautifulsoup4
-              tldextract Pillow pyzbar cryptography
-              aiohttp colorama rich
-"""
-
-from .deps import List, Path, json, os
+from .deps import List, Path, json, os, re
 from .bridge import OMobilescanBridge
 from .bulk import DomainBulkScanner
 from .config import CONFIG_FILE, FEED_DIR, IOC_FILE, LOG_FILE, VERSION, _cfg
 from .email_analyzer import EmailAnalyser
 from .export import export_phish_report
-from .ioc import PHISH_IOC_DB
+from .ioc import PHISH_IOC_DB, TRUSTED_DOMAINS, add_known_bad, read_custom_ioc
 from .qr_analyzer import QRAnalyser
-from .risk import RiskScore
 from .sms_analyzer import SMSAnalyser
-from .ui import C, color, print_header, section, with_spinner
+from .ui import C, cell, color, print_header, section, with_spinner
 from .url_analyzer import URLAnalyser
+from .utils import registered_domain
 
 # ══════════════════════════════════════════════════════════════════════════════
 #   INTERACTIVE MODULES
@@ -76,28 +30,28 @@ def _print_url_result(result: dict):
 
     parsed = result.get("parsed", {})
     if parsed.get("host"):
-        print(f"  {color('Host:', C.CYAN):<22} {color(parsed['host'], C.WHITE)}")
+        print(f"  {cell('Host:', 22, C.CYAN)} {color(parsed['host'], C.WHITE)}")
     if parsed.get("scheme"):
         clr = C.GREEN if parsed["scheme"] == "https" else C.AMBER
-        print(f"  {color('Scheme:', C.CYAN):<22} {color(parsed['scheme'], clr)}")
+        print(f"  {cell('Scheme:', 22, C.CYAN)} {color(parsed['scheme'], clr)}")
 
     # Entropy
     ent = result.get("entropy", 0)
     if ent:
         ent_clr = C.RED if ent > 4.5 else (C.AMBER if ent > 3.8 else C.GREEN)
-        print(f"  {color('URL Entropy:', C.CYAN):<22} {color(f'{ent:.2f}', ent_clr)}")
+        print(f"  {cell('URL Entropy:', 22, C.CYAN)} {color(f'{ent:.2f}', ent_clr)}")
 
     # WHOIS
     whois = result.get("whois", {})
     if whois.get("age_days") is not None:
         age_clr = C.RED if whois["age_days"] < 30 else C.GREEN
-        print(f"  {color('Domain Age:', C.CYAN):<22} "
+        print(f"  {cell('Domain Age:', 22, C.CYAN)} "
               f"{color(str(whois['age_days']) + ' days', age_clr)}")
     if whois.get("registrar"):
-        print(f"  {color('Registrar:', C.CYAN):<22} "
+        print(f"  {cell('Registrar:', 22, C.CYAN)} "
               f"{color(whois['registrar'][:45], C.DIM)}")
     if whois.get("privacy"):
-        print(f"  {color('WHOIS Privacy:', C.CYAN):<22} "
+        print(f"  {cell('WHOIS Privacy:', 22, C.CYAN)} "
               f"{color('Yes — registrant hidden', C.AMBER)}")
 
     # SSL
@@ -105,29 +59,29 @@ def _print_url_result(result: dict):
     if ssl_i.get("has_ssl"):
         ssl_str = color("✔ Valid", C.GREEN) if ssl_i.get("valid") \
                   else color("✘ Invalid", C.RED)
-        print(f"  {color('SSL:', C.CYAN):<22} {ssl_str}")
+        print(f"  {cell('SSL:', 22, C.CYAN)} {ssl_str}")
         if ssl_i.get("days_left") is not None:
             dl  = ssl_i["days_left"]
             clr = C.RED if dl < 0 else (C.AMBER if dl < 7 else C.WHITE)
-            print(f"  {color('SSL Expiry:', C.CYAN):<22} "
+            print(f"  {cell('SSL Expiry:', 22, C.CYAN)} "
                   f"{color(str(dl) + ' days', clr)}")
 
     # DNS
     dns = result.get("dns", {})
     if dns.get("ips"):
-        print(f"  {color('Resolves to:', C.CYAN):<22} "
+        print(f"  {cell('Resolves to:', 22, C.CYAN)} "
               f"{color(', '.join(dns['ips'][:3]), C.WHITE)}")
 
     # CT Log
     ct = result.get("ct_log", {})
     if ct.get("available"):
-        print(f"  {color('CT Log entries:', C.CYAN):<22} "
+        print(f"  {cell('CT Log entries:', 22, C.CYAN)} "
               f"{color(str(ct['cert_count']), C.WHITE)}")
 
     # Redirects
     chain = result.get("redirects", [])
     if len(chain) > 1:
-        print(f"  {color('Redirects:', C.CYAN):<22} "
+        print(f"  {cell('Redirects:', 22, C.CYAN)} "
               f"{color(str(len(chain)-1) + ' hops', C.AMBER)}")
         for hop in chain:
             print(f"    {color('→', C.DIM)} {color(hop[:70], C.WHITE)}")
@@ -135,10 +89,10 @@ def _print_url_result(result: dict):
     # HTML
     html = result.get("html_analysis", {})
     if html.get("title"):
-        print(f"  {color('Page title:', C.CYAN):<22} "
+        print(f"  {cell('Page title:', 22, C.CYAN)} "
               f"{color(html['title'][:55], C.WHITE)}")
     if html.get("password_fields"):
-        print(f"  {color('Password fields:', C.CYAN):<22} "
+        print(f"  {cell('Password fields:', 22, C.CYAN)} "
               f"{color(str(html['password_fields']), C.RED + C.BOLD)}")
 
     # VT / GSB
@@ -147,14 +101,14 @@ def _print_url_result(result: dict):
         mal = vt.get("malicious", 0)
         eng = vt.get("engines", 0)
         clr = C.RED_BOLD if mal > 0 else C.GREEN
-        print(f"  {color('VirusTotal:', C.CYAN):<22} "
+        print(f"  {cell('VirusTotal:', 22, C.CYAN)} "
               f"{color(f'{mal}/{eng} malicious', clr)}")
     gsb = result.get("gsb", {})
     if gsb.get("available") and gsb.get("threats"):
-        print(f"  {color('Google SB:', C.CYAN):<22} "
+        print(f"  {cell('Google SB:', 22, C.CYAN)} "
               f"{color('⛔ ' + ', '.join(gsb['threats']), C.RED_BOLD)}")
 
-    if rs:
+    if rs and result.get("verdict") != "ERROR":
         rs.print_report()
     else:
         score   = result.get("risk_score", 0)
@@ -169,7 +123,7 @@ def _print_sms_result(result: dict):
     rs  = result.get("_rs")
     txt = result.get("text", "")[:100]
     print(f"\n  {color('Message:', C.CYAN)} {color(txt + ('...' if len(result.get('text',''))>100 else ''), C.DIM)}")
-    print(f"  {color('Sender:', C.CYAN):<22} {color(result.get('sender','?'), C.WHITE)}")
+    print(f"  {cell('Sender:', 22, C.CYAN)} {color(result.get('sender','?'), C.WHITE)}")
     urls = result.get("urls_found", [])
     if urls:
         print(f"  {color('URLs found:', C.CYAN)}")
@@ -193,12 +147,12 @@ def _print_email_result(result: dict):
                  ("Reply-To", hdrs.get("reply_to", "")),
                  ("Date",     hdrs.get("date", ""))]:
         if v:
-            print(f"  {color(k+':', C.CYAN):<22} {color(str(v)[:65], C.WHITE)}")
+            print(f"  {cell(k+':', 22, C.CYAN)} {color(str(v)[:65], C.WHITE)}")
 
     # Domain auth
     fd = result.get("from_domain", "")
     if fd:
-        print(f"  {color('From Domain:', C.CYAN):<22} {color(fd, C.WHITE)}")
+        print(f"  {cell('From Domain:', 22, C.CYAN)} {color(fd, C.WHITE)}")
 
     atts = result.get("attachments", [])
     if atts:
@@ -209,11 +163,19 @@ def _print_email_result(result: dict):
             print(f"    {color('→', C.DIM)} {color(a['name'], clr)}"
                   f"  {color(str(a['size'])+'B', C.DIM)}")
 
-    urls = result.get("urls", [])
-    if urls:
-        print(color(f"\n  [i] {len(urls)} link(s) found", C.CYAN))
-        for u in urls[:5]:
-            print(f"    {color('→', C.DIM)} {color(u[:70], C.AMBER)}")
+    for name in ("spf", "dmarc"):
+        rec = result.get(name) or {}
+        if rec:
+            text = "not checked" if not rec["checked"] else rec["record"] or "missing"
+            print(f"  {cell(name.upper() + ':', 22, C.CYAN)} {color(text[:70], C.WHITE)}")
+
+    links = result.get("url_analyses", [])
+    if links:
+        print(color(f"\n  [i] {len(links)} link(s) found", C.CYAN))
+        for r in links:
+            clr = {"PHISHING": C.RED_BOLD, "SUSPICIOUS": C.RED, "QUESTIONABLE": C.AMBER}.get(r["verdict"], C.GREEN)
+            line = f"{r['risk_score']:>3}/100  {r['verdict']:<13}"
+            print(f"    {color(line, clr)} {color(r['input_url'][:70], C.WHITE)}")
 
     if rs:
         rs.print_report()
@@ -224,9 +186,9 @@ def _prompt_export(results: list):
         return
     print()
     choice = input(color(
-        "  [?] Export report? [J]SON / [T]XT / [H]TML / [N]o: ", C.AMBER
+        "  [?] Export report? [J]SON / [T]XT / [H]TML / [C]SV / [N]o: ", C.AMBER
     )).strip().upper()
-    if choice in ("J", "T", "H"):
+    if choice in ("J", "T", "H", "C"):
         export_phish_report(results, choice)
 
 
@@ -235,7 +197,6 @@ def module_url_scan():
     section("Enter URL(s) to analyse")
     print(color("  [i] Enter one URL per line. Empty line to start scan.", C.DIM))
     print(color("  [i] Accepts: full URLs, domains, IP addresses.\n", C.DIM))
-    print(color("  [i] Tip: --deep / --fast mode toggleable below.\n", C.DIM))
 
     urls = []
     while True:
@@ -300,12 +261,12 @@ def module_sms_scan():
             print(color(f"  [✘] File not found: {path}", C.RED))
             return
         print(color(f"  [*] Loading messages from {path}...", C.DIM))
-        if choice == "3":
-            results = _bridge.analyse_sms_backup(path)
-        else:
+        try:
             msgs = _sms_analyser.load_from_file(path)
-            print(color(f"  [✔] Loaded {len(msgs)} messages", C.GREEN))
-            results = _sms_analyser.analyse_bulk(msgs, min_score=20)
+        except ValueError:
+            return
+        print(color(f"  [✔] Loaded {len(msgs)} messages", C.GREEN))
+        results = _sms_analyser.analyse_bulk(msgs, min_score=20)
 
         _session_results.extend(results)
         section(f"Found {len(results)} suspicious message(s)")
@@ -317,7 +278,7 @@ def module_sms_scan():
 
 
 def module_email_scan():
-    print_header("Email Phishing Analyser — SPF/DMARC/DKIM Aware")
+    print_header("Email Phishing Analyser — SPF/DMARC Aware")
     print(f"  {color('[1]', C.GREEN)} Analyse .eml file")
     print(f"  {color('[2]', C.GREEN)} Paste raw email headers + body")
     print()
@@ -347,6 +308,9 @@ def module_email_scan():
     else:
         return
 
+    if result.get("error"):
+        print(color(f"  [✘] {result['error']}", C.RED))
+        return
     _session_results.append(result)
     _print_email_result(result)
     _prompt_export([result])
@@ -392,7 +356,7 @@ def module_bulk_scan():
     threads_raw = input(color(
         f"  [»] Threads (Enter = {_bulk_scanner.threads}): ", C.CYAN)).strip()
     if threads_raw.isdigit():
-        _bulk_scanner.threads = int(threads_raw)
+        _bulk_scanner.threads = max(1, min(int(threads_raw), 100))
 
     print(color(f"\n  [*] Scanning with {_bulk_scanner.threads} threads...\n", C.DIM))
 
@@ -405,7 +369,10 @@ def module_bulk_scan():
         print(color(f"  [✔] {len(urls)} URLs extracted from OMOBILESCAN report", C.GREEN))
         results = _bulk_scanner.scan_list(urls, min_score)
     else:
-        results = _bulk_scanner.scan_file(path, min_score)
+        try:
+            results = _bulk_scanner.scan_file(path, min_score)
+        except OSError:
+            return
 
     _session_results.extend(results)
 
@@ -455,10 +422,10 @@ def module_omobilescan_bridge():
         return
 
     section("Report Overview")
-    print(f"  {color('Platform:', C.CYAN):<22} {color(report.get('platform','unknown'), C.WHITE)}")
-    print(f"  {color('Apps scanned:', C.CYAN):<22} {color(str(len(report.get('apps',[]))), C.WHITE)}")
-    print(f"  {color('IOC findings:', C.CYAN):<22} {color(str(len(report.get('ioc',[]))), C.WHITE)}")
-    print(f"  {color('Connections:', C.CYAN):<22} {color(str(len(report.get('connections',[]))), C.WHITE)}")
+    print(f"  {cell('Platform:', 22, C.CYAN)} {color(report.get('platform','unknown'), C.WHITE)}")
+    print(f"  {cell('Apps scanned:', 22, C.CYAN)} {color(str(len(report.get('apps',[]))), C.WHITE)}")
+    print(f"  {cell('IOC findings:', 22, C.CYAN)} {color(str(len(report.get('ioc',[]))), C.WHITE)}")
+    print(f"  {cell('Connections:', 22, C.CYAN)} {color(str(len(report.get('connections',[]))), C.WHITE)}")
 
     urls = _bridge.extract_urls_from_report(report)
     print(color(f"\n  [✔] {len(urls)} URL(s) extracted from report", C.GREEN))
@@ -476,7 +443,7 @@ def module_omobilescan_bridge():
         section(f"OPHISH Summary — {analysis['phishing_count']} Phishing, "
                 f"{analysis['high_risk_count']} High-Risk")
         for r in results[:20]:
-            clr = r.get("_rs", RiskScore()).verdict_color
+            clr = r["_rs"].verdict_color
             score_str = f"{r.get('risk_score', 0):3}/100"
             print(f"  {color('⚑', C.RED)}  {r.get('input_url','')[:58]:<60} "
                   f"{color(score_str, clr)}  "
@@ -489,57 +456,61 @@ def module_omobilescan_bridge():
 
 
 def module_ioc_manager():
-    """Manage custom IOC blacklist."""
-    print_header("Custom IOC Manager")
-    print(color(f"  [i] IOC file: {IOC_FILE}", C.DIM))
+    """Manage the own blacklist and the trusted domains."""
+    print_header("Blacklist & Trusted Domains")
+    print(color(f"  [i] File: {IOC_FILE}", C.DIM))
     print()
-    print(f"  {color('[1]', C.GREEN)} Add phishing domain")
-    print(f"  {color('[2]', C.GREEN)} View current custom IOCs")
-    print(f"  {color('[3]', C.GREEN)} Remove domain")
+    print(f"  {color('[1]', C.GREEN)} Add phishing domain or URL")
+    print(f"  {color('[2]', C.GREEN)} Add trusted domain")
+    print(f"  {color('[3]', C.GREEN)} View both lists")
+    print(f"  {color('[4]', C.GREEN)} Remove an entry")
     print()
     choice = input(color("  [»] Select: ", C.CYAN)).strip()
-
-    custom = {}
-    if IOC_FILE.exists():
-        try:
-            with open(IOC_FILE, encoding="utf-8") as f:
-                custom = json.load(f)
-        except Exception:
-            pass
-
-    custom.setdefault("known_phish_domains", [])
-    custom.setdefault("legit_domains", [])
+    try:
+        custom = read_custom_ioc()
+    except (OSError, ValueError) as e:
+        print(color(f"  [✘] {IOC_FILE}: {e}", C.RED))
+        return
+    bad, good = custom["known_phish_domains"], custom["legit_domains"]
+    entries = [(bad, d) for d in bad] + [(good, d) for d in good]
 
     if choice == "1":
-        domain = input(color("  [»] Domain to blacklist: ", C.CYAN)).strip().lower()
-        if domain and domain not in custom["known_phish_domains"]:
-            custom["known_phish_domains"].append(domain)
-            PHISH_IOC_DB["known_phish_domains"].append(domain)
-            with open(IOC_FILE, "w", encoding="utf-8") as f:
-                json.dump(custom, f, indent=2)
-            print(color(f"  [✔] Added: {domain}", C.GREEN_BOLD))
-        else:
+        entry = input(color("  [»] Domain or URL to block: ", C.CYAN)).strip().lower()
+        if not entry or entry in bad:
             print(color("  [i] Already in list or empty input.", C.DIM))
-
+            return
+        bad.append(entry)
+        add_known_bad(entry)
     elif choice == "2":
-        domains = custom.get("known_phish_domains", [])
-        if domains:
-            section(f"Custom IOC list ({len(domains)} entries)")
-            for i, d in enumerate(domains, 1):
-                print(f"  {color(str(i).rjust(3), C.DIM)}  {color(d, C.RED)}")
-        else:
-            print(color("  [i] No custom IOCs yet.", C.DIM))
-
-    elif choice == "3":
-        idx_raw = input(color("  [»] Entry number to remove: ", C.CYAN)).strip()
-        if idx_raw.isdigit():
-            idx = int(idx_raw) - 1
-            domains = custom.get("known_phish_domains", [])
-            if 0 <= idx < len(domains):
-                removed = domains.pop(idx)
-                with open(IOC_FILE, "w", encoding="utf-8") as f:
-                    json.dump(custom, f, indent=2)
-                print(color(f"  [✔] Removed: {removed}", C.GREEN))
+        entry = registered_domain(re.sub(r"^[a-z]+://", "", input(
+            color("  [»] Domain to trust: ", C.CYAN)).strip().lower()).split("/")[0])
+        if "." not in entry or entry in TRUSTED_DOMAINS:
+            print(color("  [i] Already trusted or not a domain.", C.DIM))
+            return
+        good.append(entry)
+        TRUSTED_DOMAINS.add(entry)
+    elif choice in ("3", "4"):
+        for title, items, clr in (("Blacklist", bad, C.RED), ("Trusted", good, C.GREEN)):
+            section(f"{title} ({len(items)} own entries)")
+            for d in items:
+                print(f"  {color(str(entries.index((items, d)) + 1).rjust(3), C.DIM)}  {color(d, clr)}")
+        if choice == "3" or not entries:
+            return
+        raw = input(color("  [»] Entry number to remove: ", C.CYAN)).strip()
+        if not raw.isdigit() or not 1 <= int(raw) <= len(entries):
+            print(color("  [✘] No such entry.", C.RED))
+            return
+        items, entry = entries[int(raw) - 1]
+        items.remove(entry)
+        print(color("  [i] Takes effect at the next start.", C.DIM))
+    else:
+        return
+    try:
+        IOC_FILE.parent.mkdir(parents=True, exist_ok=True)
+        IOC_FILE.write_text(json.dumps(custom, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(color(f"  [✔] Saved: {entry}", C.GREEN_BOLD))
+    except OSError as e:
+        print(color(f"  [✘] Not saved: {e}", C.RED))
 
 
 def module_config():
@@ -571,7 +542,7 @@ def _print_help():
   [4] QR Code          Decodes QR images and analyses URLs (QRishing)
   [5] Bulk Scanner     Threaded scan of hundreds of URLs
   [6] OMOBILESCAN      Analyses URLs from OMOBILESCAN reports
-  [7] IOC Manager      Manage custom phishing domain blacklist
+  [7] IOC Manager      Own blacklist and trusted domains
   [8] Configuration    View/edit settings and API keys
 
   ── What OPHISH Checks ──────────────────────────────────────────────
@@ -582,7 +553,7 @@ def _print_help():
     · Unicode mixed-script attack detection
     · Typosquatting (Levenshtein distance scoring)
     · Brand impersonation (16+ brands)
-    · Known phishing domain blacklist + custom IOC feeds
+    · Own blacklist and threat feeds, trusted domains
     · Suspicious TLD detection (30+ bad TLDs)
     · WHOIS domain age (new = high risk)
     · Certificate Transparency log history
@@ -601,7 +572,7 @@ def _print_help():
     · Sender ID anomaly detection
 
   Email Analysis:
-    · SPF / DMARC / DKIM DNS authentication
+    · SPF / DMARC records of the sender domain
     · Reply-To / Return-Path mismatch detection
     · Authentication-Results header parsing
     · Dangerous attachment detection + double-extension trick
@@ -627,5 +598,5 @@ def _print_help():
 
   ── Dependencies ────────────────────────────────────────────────────
     pip install requests dnspython python-whois
-                beautifulsoup4 tldextract Pillow pyzbar
+                beautifulsoup4 Pillow pyzbar   (QR also: libzbar0)
     """, C.GREEN_DIM))
